@@ -16,6 +16,9 @@ def create_app():
     app = FastAPI(
         title=settings.APP_TITLE,
         version=settings.APP_VERSION,
+        docs_url="/docs" if settings.ENVIRONMENT.lower() != "production" else None,
+        redoc_url="/redoc" if settings.ENVIRONMENT.lower() != "production" else None,
+        openapi_url="/openapi.json" if settings.ENVIRONMENT.lower() != "production" else None,
     )
 
     DB_URL = settings.db_url

@@ -303,8 +303,8 @@ def approve_job(db: Session, job_id: int, user_email: str) -> JobApproveResponse
             db.query(ProductMaster)
             .filter(
                 ProductMaster.client_id == client_id,
-                ProductMaster.manufacturer == cpl.manufacturer_name,
-                ProductMaster.manufacturer_part_number == cpl.manufacturer_part_number,
+                func.upper(ProductMaster.manufacturer) == func.upper(cpl.manufacturer_name),
+                func.upper(ProductMaster.manufacturer_part_number) == func.upper(cpl.manufacturer_part_number),
             )
             .first()
         )

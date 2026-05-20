@@ -120,7 +120,7 @@ def upload_cpl_service(
             notify(f"Processing CPL rows ({processed_rows}/{total_rows})...", 40 + int(20 * processed_rows / total_rows))
 
         mfr_name = normalize_upper(row.get("manufacturer"))
-        part_number = clean(row.get("part_number"))
+        part_number = normalize_upper(row.get("part_number"))
         
         if not part_number:
             continue

@@ -13,7 +13,8 @@ class Settings(BaseSettings):
     # App Metadata
     APP_TITLE: str = "Winvale GSA Automation"
     APP_VERSION: str = "1.0.1"
-    APP_GREET_MESSAGE: str = "Welcome To Winvale GSA Automation Tool. For more routes go to /docs."
+    ENVIRONMENT: str = Field(default="development")
+    APP_GREET_MESSAGE: str = "Welcome To Winvale GSA Automation Tool."
 
     # Database Configuration
     DB_DIALECT: str = Field(default="postgresql+psycopg2")

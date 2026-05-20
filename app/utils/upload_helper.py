@@ -163,6 +163,9 @@ def normalize(value, field_name):
     if isinstance(value, float) and math.isnan(value):
         return DEFAULT_VALUES.get(field_name)
 
+    if field_name in ("manufacturer", "manufacturer_part_number"):
+        return str(value).strip().upper()
+
     if field_name in STRING_FIELDS:
         return str(value).strip()
 

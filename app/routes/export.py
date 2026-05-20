@@ -51,21 +51,15 @@ def _get_products_cache_key(client_id: Optional[int]) -> str:
 async def get_export_events(task_id: str, current_user=Depends(get_current_user)):
     channel = f"events:export:{task_id}"
     
-    # Get current status to send initial state
     status = _get_export_status(task_id)
     
     async def sse_wrapper():
-        # 1. Send current status if available
         if status:
             yield f"data: {format_sse_event(status)}\n\n"
-            # If already finished, we don't need to listen to the channel
             if status.get("status") in ["completed", "failed"]:
                 return
 
-        # 2. Otherwise listen to the channel for updates
         async for event in event_generator(channel):
-            # Skip the generic 'connected' message from event_generator 
-            # as we already sent the status or want to keep it clean
             if 'status": "connected' in event:
                 continue
             yield event
@@ -113,8 +107,6 @@ def start_export_price_modifications(
         if status and status.get("status") == "completed":
             return {"task_id": cached_task_id}
 
-    # Verify data exists before starting background task
-    # Use .first() on ID for faster existence check than .count()
     exists_query = db.query(ModificationAction.action_id)
     if types:
         exists_query = exists_query.filter(ModificationAction.action_type.in_(types))
@@ -162,7 +154,6 @@ def start_export_products(
             return {"task_id": cached_task_id}
 
     # Verify products exist before starting background task
-    # Use .first() on ID for faster existence check than .count()
     product_exists = db.query(ProductMaster.product_id).filter(
         ProductMaster.client_id == client_id,
         ProductMaster.is_deleted.is_(False)
@@ -192,7 +183,6 @@ def run_export_modifications_background(task_id, client_id, job_id, types, user_
             _set_export_status(task_id, payload)
             redis_client.publish(f"events:export:{task_id}", format_sse_event(payload))
 
-        # Count total rows for progress tracking
         total_query = db.query(ModificationAction).filter(ModificationAction.action_type.in_(types if types else []))
         if client_id: total_query = total_query.filter(ModificationAction.client_id == client_id)
         if job_id: total_query = total_query.filter(ModificationAction.job_id == job_id)
@@ -200,7 +190,6 @@ def run_export_modifications_background(task_id, client_id, job_id, types, user_
 
         def progress_callback(processed):
             if total_rows > 0:
-                # Map generating phase to 20% - 70%
                 percent = 20 + int(50 * (processed / total_rows))
                 notify(f"Generating Excel (Row {processed:,} / {total_rows:,})...", percent)
 
@@ -213,12 +202,10 @@ def run_export_modifications_background(task_id, client_id, job_id, types, user_
 
         stream.seek(0)
         
-        # Generate descriptive filename
         date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         filename = f"modifications_{date_str}.xlsx"
         
         try:
-            # If client_id is missing but job_id is present, fetch client_id from job
             if not client_id and job_id:
                 job = db.query(Job).filter_by(job_id=job_id).first()
                 if job:
@@ -274,7 +261,6 @@ def run_export_products_background(task_id, client_id, user_email):
 
         def progress_callback(processed):
             if total_rows > 0:
-                # Map generating phase to 20% - 70%
                 percent = 20 + int(50 * (processed / total_rows))
                 notify(f"Generating Excel (Row {processed:,} / {total_rows:,})...", percent)
 

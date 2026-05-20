@@ -107,7 +107,7 @@ def upload_products(db: Session, client_id: int, file, user_email: str, progress
         ).all()
 
         product_lookup = {
-            (m, mpn): (pid, sig, is_del, did)
+            (str(m).strip().upper(), str(mpn).strip().upper()): (pid, sig, is_del, did)
             for (m, mpn, pid, sig, is_del, did) in existing_rows
         }
 
