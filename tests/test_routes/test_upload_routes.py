@@ -93,3 +93,28 @@ class TestResetUpload:
     def test_unauthenticated(self, unauth_client):
         resp = unauth_client.post("/upload/1/reset")
         assert resp.status_code in (401, 403)
+
+
+class TestUploadEvents:
+    """GET /upload/{client_id}/events — SSE stream."""
+
+    def test_success(self, client):
+        with patch("app.routes.upload._get_upload_status", return_value={"status": "completed", "processed_count": 10}) as mock_get_status:
+            resp = client.get("/upload/1/events")
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers["content-type"]
+            # Read first few lines of the stream
+            lines = []
+            for line in resp.iter_lines():
+                if line:
+                    lines.append(line.decode("utf-8"))
+                if len(lines) >= 2:
+                    break
+            assert len(lines) > 0
+            assert any("completed" in l for l in lines)
+            mock_get_status.assert_called_once_with(1)
+
+    def test_unauthenticated(self, unauth_client):
+        resp = unauth_client.get("/upload/1/events")
+        assert resp.status_code in (401, 403)
+

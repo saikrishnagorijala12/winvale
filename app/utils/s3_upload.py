@@ -96,12 +96,25 @@ def save_uploaded_file(db: Session, client_id: int, file, user_email: str, type,
     client = db.query(ClientProfile).filter_by(client_id=client_id).first()
     user = db.query(User).filter_by(email=user_email).first()
 
-    _, ext = os.path.splitext(file.filename)
+    base, ext = os.path.splitext(file.filename)
     unique_id = uuid4().hex[:8]
+    clean_base = clean(base)
 
-    filename = (
-        f"{job_id}_{unique_id}_{clean(file.filename)}"
-    )
+    if client:
+        clean_client = "".join(c if c.isalnum() else "_" for c in client.company_name)
+    else:
+        clean_client = f"client_{client_id}"
+
+    if type == "gsa_upload":
+        filename = f"{clean_client}_master_{unique_id}_{clean_base}{ext}"
+    elif type == "logo_upload":
+        filename = f"{clean_client}_logo_{unique_id}_{clean_base}{ext}"
+    elif type == "cpl_upload" and job_id:
+        filename = f"{clean_client}_job_{job_id}_{unique_id}_{clean_base}{ext}"
+    else:
+        prefix = f"job_{job_id}" if job_id else type
+        filename = f"{clean_client}_{prefix}_{unique_id}_{clean_base}{ext}"
+
 
     result = gsa_upload(file, filename, type)
 

@@ -133,7 +133,7 @@ def export_price_modifications_excel(
         if action_type in selected_types_set:
             sheets[action_type] = create_sheet(title, action_type)
 
-    # Use Raw SQL for minimum overhead
+    # Using Raw SQL for minimum overhead
     sql = text("""
         SELECT 
             m.*,
@@ -271,7 +271,7 @@ def export_products_excel(db, client_id: Optional[int] = None, progress_callback
 
     merges = PRODUCT_EXPORT_MERGES
 
-    # Shift merges if "Client Details" was inserted
+    # Shifting merges if "Client Details" was inserted
     offset = 1 if client_id is None else 0
     adjusted_merges = [(start + offset, end + offset) for start, end in merges]
 
@@ -319,7 +319,7 @@ def export_products_excel(db, client_id: Optional[int] = None, progress_callback
 
     ws.append(header_row_2)
 
-    # Use Raw SQL for maximum performance with 200k+ rows
+    # Using Raw SQL for maximum performance with 200k+ rows
     sql = text("""
         SELECT 
             p.*, 
@@ -342,7 +342,7 @@ def export_products_excel(db, client_id: Optional[int] = None, progress_callback
         if progress_callback and row_count % 1000 == 0:
             progress_callback(processed=row_count)
 
-        # Build row using raw result access
+        # Building row using raw result access
         prefix = [res.client_name] if client_id is None else []
         
         row = prefix + [

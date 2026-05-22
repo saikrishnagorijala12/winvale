@@ -35,6 +35,9 @@ class FileWrapper:
 def _analysis_status_key(client_id: int) -> str:
     return f"analysis:client:{client_id}:latest"
 
+def _analysis_status_job_key(job_id: int) -> str:
+    return f"analysis:job:{job_id}"
+
 def _set_analysis_status(client_id: int, payload: dict) -> None:
     try:
         redis_client.setex(
@@ -45,9 +48,26 @@ def _set_analysis_status(client_id: int, payload: dict) -> None:
     except RedisError:
         pass
 
+def _set_analysis_status_by_job(job_id: int, payload: dict) -> None:
+    try:
+        redis_client.setex(
+            _analysis_status_job_key(job_id),
+            ANALYSIS_STATUS_TTL,
+            json.dumps(payload),
+        )
+    except RedisError:
+        pass
+
 def _get_analysis_status(client_id: int) -> dict | None:
     try:
         payload = redis_client.get(_analysis_status_key(client_id))
+        return json.loads(payload) if payload else None
+    except RedisError:
+        return None
+
+def _get_analysis_status_by_job(job_id: int) -> dict | None:
+    try:
+        payload = redis_client.get(_analysis_status_job_key(job_id))
         return json.loads(payload) if payload else None
     except RedisError:
         return None
@@ -79,6 +99,40 @@ async def get_analysis_events(
     channel = f"events:analysis:{client_id}"
     return StreamingResponse(
         event_generator(channel),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+@router.get("/events/{job_id}")
+async def get_analysis_events_by_job(
+    job_id: int,
+    current_user=Depends(get_current_user),
+):
+    """
+    SSE endpoint for real-time analysis progress updates by job ID.
+    """
+    channel = f"events:analysis:job:{job_id}"
+    
+    # Retrieve cached status for job
+    status = _get_analysis_status_by_job(job_id)
+    
+    async def sse_wrapper():
+        if status:
+            yield f"data: {format_sse_event(status)}\n\n"
+            if status.get("status") in ["completed", "failed"]:
+                return
+
+        async for event in event_generator(channel):
+            if 'status": "connected' in event:
+                continue
+            yield event
+
+    return StreamingResponse(
+        sse_wrapper(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -160,6 +214,12 @@ async def upload_cpl(
         "percent": 0,
         "job_id": job_id
     })
+    _set_analysis_status_by_job(job_id, {
+        "status": "processing",
+        "message": "Starting analysis...",
+        "percent": 0,
+        "job_id": job_id
+    })
 
     background_tasks.add_task(
         run_analysis_background,
@@ -182,7 +242,9 @@ def run_analysis_background(client_id: int, file_data: list[dict], user_email: s
         def progress_callback(message: str, percent: int, **kwargs):
             payload = {"status": "processing", "message": message, "percent": percent, "job_id": job_id}
             _set_analysis_status(client_id, payload)
+            _set_analysis_status_by_job(job_id, payload)
             redis_client.publish(f"events:analysis:{client_id}", format_sse_event(payload))
+            redis_client.publish(f"events:analysis:job:{job_id}", format_sse_event(payload))
 
         result = upload_cpl_service(
             db=db,
@@ -200,7 +262,9 @@ def run_analysis_background(client_id: int, file_data: list[dict], user_email: s
             "result": result.model_dump()
         }
         _set_analysis_status(client_id, final_payload)
+        _set_analysis_status_by_job(job_id, final_payload)
         redis_client.publish(f"events:analysis:{client_id}", format_sse_event(final_payload))
+        redis_client.publish(f"events:analysis:job:{job_id}", format_sse_event(final_payload))
 
         invalidate_pattern(redis_client, "products:all:*")
         invalidate_pattern(redis_client, f"products:client:{client_id}:*")
@@ -211,6 +275,8 @@ def run_analysis_background(client_id: int, file_data: list[dict], user_email: s
     except Exception as e:
         error_payload = {"status": "failed", "message": str(e), "percent": 0}
         _set_analysis_status(client_id, error_payload)
+        _set_analysis_status_by_job(job_id, error_payload)
         redis_client.publish(f"events:analysis:{client_id}", format_sse_event(error_payload))
+        redis_client.publish(f"events:analysis:job:{job_id}", format_sse_event(error_payload))
     finally:
         db.close()

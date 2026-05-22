@@ -66,8 +66,21 @@ async def get_upload_events(
     SSE endpoint for real-time upload progress updates.
     """
     channel = f"events:upload:{client_id}"
+    status_payload = _get_upload_status(client_id)
+
+    async def sse_wrapper():
+        if status_payload:
+            yield f"data: {format_sse_event(status_payload)}\n\n"
+            if status_payload.get("status") in ["completed", "failed"]:
+                return
+
+        async for event in event_generator(channel):
+            if 'status": "connected' in event:
+                continue
+            yield event
+
     return StreamingResponse(
-        event_generator(channel),
+        sse_wrapper(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -133,6 +146,10 @@ async def upload_products(
         },
     )
 
+    # Invalidate product caches at the start of upload
+    invalidate_pattern(redis_client, "products:all:*")
+    invalidate_pattern(redis_client, f"products:client:{client_id}:*")
+
     background_tasks.add_task(
         run_upload_background,
         upload_id,
@@ -171,6 +188,10 @@ def run_upload_background(
                 f"events:upload:{client_id}",
                 format_sse_event(current_status)
             )
+
+            # Invalidate product caches progressively to keep both pages in sync
+            invalidate_pattern(redis_client, "products:all:*")
+            invalidate_pattern(redis_client, f"products:client:{client_id}:*")
 
     try:
         result = upload_products_service(
