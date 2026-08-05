@@ -166,8 +166,15 @@ def export_price_modifications_excel(
         "client_id": client_id,
         "job_id": job_id
     }
-    
-    result = db.execute(sql, params)
+
+    # stream_results + yield_per makes psycopg2 use a server-side cursor
+    # and fetch in bounded chunks, instead of buffering the entire result
+    # set (potentially hundreds of thousands of rows across 40+ joined
+    # columns for a large job) into memory before this loop even starts.
+    result = db.execute(
+        sql, params,
+        execution_options={"stream_results": True, "yield_per": 1000},
+    )
 
     row_count = 0
     for res in result:
@@ -334,7 +341,13 @@ def export_products_excel(db, client_id: Optional[int] = None, progress_callback
     """)
     
     params = {"client_id": client_id} if client_id is not None else {}
-    result = db.execute(sql, params)
+    # See comment in export_price_modifications_excel above - streams
+    # rows from Postgres in bounded chunks instead of buffering all
+    # 200k+ product rows into memory at once.
+    result = db.execute(
+        sql, params,
+        execution_options={"stream_results": True, "yield_per": 1000},
+    )
 
     row_count = 0
     for res in result:

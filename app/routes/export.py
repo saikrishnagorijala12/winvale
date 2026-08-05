@@ -8,11 +8,13 @@ from io import BytesIO
 from typing import List, Optional
 from fastapi import Query
 from datetime import datetime, timezone
+import asyncio
+import time
 import uuid
 import json
 import logging
 from app.redis_client import redis_client
-from app.utils.sse import event_generator, format_sse_event
+from app.utils.sse import event_generator, format_sse_event, redis_async
 from app.utils.s3_upload import upload_export, generate_presigned_url
 from app.models.client_profiles import ClientProfile
 from app.models.client_contracts import ClientContracts
@@ -28,6 +30,13 @@ router = APIRouter(prefix="/export", tags=["Export"])
 
 EXPORT_TASK_TTL = 60 * 60 * 24
 
+# Same rationale as ANALYSIS_STALE_SECONDS in routes/pricelist.py: export
+# also runs as an in-process BackgroundTask, so an OOM-killed worker
+# skips the except block entirely and never writes "failed" - the last
+# successful notify() just freezes there without this check.
+EXPORT_STALE_SECONDS = 5 * 60
+STALE_RECHECK_INTERVAL_SECONDS = 30
+
 def _export_status_key(task_id: str) -> str:
     return f"export:task:{task_id}"
 
@@ -37,6 +46,50 @@ def _set_export_status(task_id: str, payload: dict) -> None:
 def _get_export_status(task_id: str) -> dict | None:
     payload = redis_client.get(_export_status_key(task_id))
     return json.loads(payload) if payload else None
+
+def _parse_iso(ts: str | None):
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts)
+    except (TypeError, ValueError):
+        return None
+
+def _is_export_stale(payload: dict | None) -> bool:
+    if not payload or payload.get("status") != "processing":
+        return False
+    last_updated = _parse_iso(payload.get("last_updated_at"))
+    if not last_updated:
+        return False
+    age = (datetime.now(timezone.utc) - last_updated).total_seconds()
+    return age > EXPORT_STALE_SECONDS
+
+def _mark_export_stale_if_dead(task_id: str, payload: dict | None) -> dict | None:
+    """If `payload` looks like a dead export task, flip it to "failed" in
+    Redis and publish that so any listening SSE client unsticks, returning
+    the updated payload. Otherwise returns `payload` unchanged.
+    """
+    if not _is_export_stale(payload):
+        return payload
+
+    failed_payload = {
+        **payload,
+        "status": "failed",
+        "message": (
+            "Export appears to have stalled or crashed (no progress for "
+            f"over {EXPORT_STALE_SECONDS // 60} minutes). Please try again."
+        ),
+    }
+    _set_export_status(task_id, failed_payload)
+    try:
+        redis_client.publish(f"events:export:{task_id}", format_sse_event(failed_payload))
+    except Exception:
+        pass
+    logger.warning(
+        "Marked stale export task_id=%s as failed (no heartbeat in over %ss)",
+        task_id, EXPORT_STALE_SECONDS,
+    )
+    return failed_payload
 
 def _get_modifications_cache_key(job_id: Optional[int], types: Optional[List[str]]) -> str:
     sorted_types = ",".join(sorted(types)) if types else "all"
@@ -50,20 +103,47 @@ def _get_products_cache_key(client_id: Optional[int]) -> str:
 @router.get("/events/{task_id}")
 async def get_export_events(task_id: str, current_user=Depends(get_current_user)):
     channel = f"events:export:{task_id}"
-    
-    status = _get_export_status(task_id)
-    
+
+    # Catch a dead/stalled export right at connect time.
+    status = _mark_export_stale_if_dead(task_id, _get_export_status(task_id))
+
     async def sse_wrapper():
         if status:
             yield f"data: {format_sse_event(status)}\n\n"
             if status.get("status") in ["completed", "failed"]:
                 return
 
-        async for event in event_generator(channel):
-            if 'status": "connected' in event:
-                continue
-            yield event
+        # Also catch a task that dies *while* this connection is already
+        # open - see the equivalent loop in routes/pricelist.py for why a
+        # periodic re-check (rather than only relying on a "failed" event
+        # ever being published) is needed for a SIGKILL'd worker.
+        last_stale_check = time.monotonic()
+        pubsub = redis_async.pubsub()
+        await pubsub.subscribe(channel)
+        try:
+            while True:
+                message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                if message:
+                    yield f"data: {message['data']}\n\n"
+                    try:
+                        event_payload = json.loads(message["data"])
+                    except (TypeError, json.JSONDecodeError):
+                        event_payload = None
+                    if event_payload and event_payload.get("status") in ("completed", "failed"):
+                        return
 
+                if time.monotonic() - last_stale_check >= STALE_RECHECK_INTERVAL_SECONDS:
+                    last_stale_check = time.monotonic()
+                    current = _get_export_status(task_id)
+                    updated = _mark_export_stale_if_dead(task_id, current)
+                    if updated and updated.get("status") == "failed" and (not current or current.get("status") != "failed"):
+                        yield f"data: {format_sse_event(updated)}\n\n"
+                        return
+
+                await asyncio.sleep(0.1)
+        finally:
+            await pubsub.unsubscribe(channel)
+            await pubsub.close()
 
     return StreamingResponse(
         sse_wrapper(),
@@ -120,8 +200,13 @@ def start_export_price_modifications(
 
 
     task_id = str(uuid.uuid4())
-    _set_export_status(task_id, {"status": "processing", "percent": 0, "message": "Starting export..."})
-    
+    _set_export_status(task_id, {
+        "status": "processing",
+        "percent": 0,
+        "message": "Starting export...",
+        "last_updated_at": datetime.now(timezone.utc).isoformat(),
+    })
+
     background_tasks.add_task(
         run_export_modifications_background,
         task_id,
@@ -164,8 +249,13 @@ def start_export_products(
 
 
     task_id = str(uuid.uuid4())
-    _set_export_status(task_id, {"status": "processing", "percent": 0, "message": "Starting export..."})
-    
+    _set_export_status(task_id, {
+        "status": "processing",
+        "percent": 0,
+        "message": "Starting export...",
+        "last_updated_at": datetime.now(timezone.utc).isoformat(),
+    })
+
     background_tasks.add_task(
         run_export_products_background,
         task_id,
@@ -179,7 +269,12 @@ def run_export_modifications_background(task_id, client_id, job_id, types, user_
     db = SessionLocal()
     try:
         def notify(message, percent):
-            payload = {"status": "processing", "percent": percent, "message": message}
+            payload = {
+                "status": "processing",
+                "percent": percent,
+                "message": message,
+                "last_updated_at": datetime.now(timezone.utc).isoformat(),
+            }
             _set_export_status(task_id, payload)
             redis_client.publish(f"events:export:{task_id}", format_sse_event(payload))
 
@@ -224,11 +319,12 @@ def run_export_modifications_background(task_id, client_id, job_id, types, user_
         s3_key = upload_export(stream, filename, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         
         final_payload = {
-            "status": "completed", 
-            "percent": 100, 
-            "message": "Export ready", 
+            "status": "completed",
+            "percent": 100,
+            "message": "Export ready",
             "s3_key": s3_key,
-            "filename": filename
+            "filename": filename,
+            "last_updated_at": datetime.now(timezone.utc).isoformat(),
         }
         _set_export_status(task_id, final_payload)
         redis_client.publish(f"events:export:{task_id}", format_sse_event(final_payload))
@@ -239,7 +335,11 @@ def run_export_modifications_background(task_id, client_id, job_id, types, user_
 
 
     except Exception as e:
-        error_payload = {"status": "failed", "message": str(e)}
+        error_payload = {
+            "status": "failed",
+            "message": str(e),
+            "last_updated_at": datetime.now(timezone.utc).isoformat(),
+        }
         _set_export_status(task_id, error_payload)
         redis_client.publish(f"events:export:{task_id}", format_sse_event(error_payload))
     finally:
@@ -249,7 +349,12 @@ def run_export_products_background(task_id, client_id, user_email):
     db = SessionLocal()
     try:
         def notify(message, percent):
-            payload = {"status": "processing", "percent": percent, "message": message}
+            payload = {
+                "status": "processing",
+                "percent": percent,
+                "message": message,
+                "last_updated_at": datetime.now(timezone.utc).isoformat(),
+            }
             _set_export_status(task_id, payload)
             redis_client.publish(f"events:export:{task_id}", format_sse_event(payload))
 
@@ -278,11 +383,12 @@ def run_export_products_background(task_id, client_id, user_email):
         s3_key = upload_export(stream, filename, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         
         final_payload = {
-            "status": "completed", 
-            "percent": 100, 
-            "message": "Export ready", 
+            "status": "completed",
+            "percent": 100,
+            "message": "Export ready",
             "s3_key": s3_key,
-            "filename": filename
+            "filename": filename,
+            "last_updated_at": datetime.now(timezone.utc).isoformat(),
         }
         _set_export_status(task_id, final_payload)
         redis_client.publish(f"events:export:{task_id}", format_sse_event(final_payload))
@@ -294,7 +400,11 @@ def run_export_products_background(task_id, client_id, user_email):
 
     except Exception as e:
 
-        error_payload = {"status": "failed", "message": str(e)}
+        error_payload = {
+            "status": "failed",
+            "message": str(e),
+            "last_updated_at": datetime.now(timezone.utc).isoformat(),
+        }
         _set_export_status(task_id, error_payload)
         redis_client.publish(f"events:export:{task_id}", format_sse_event(error_payload))
     finally:
