@@ -1,5 +1,6 @@
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, select, update, insert
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from datetime import datetime, timedelta
 from fastapi import HTTPException
 from collections import Counter, defaultdict
@@ -292,98 +293,140 @@ def approve_job(db: Session, job_id: int, user_email: str) -> JobApproveResponse
         elif action.product_id:
             existing_product_actions[action.product_id].append(action)
 
-    for action in new_product_actions:
+    # 1. Pre-fetch client products lookup to avoid loops querying database for matching new products
+    existing_rows = db.execute(
+        select(
+            ProductMaster.product_id,
+            ProductMaster.manufacturer,
+            ProductMaster.manufacturer_part_number,
+        ).where(ProductMaster.client_id == client_id)
+    ).all()
 
+    product_lookup = {
+        (str(m).strip().upper(), str(mpn).strip().upper()): pid
+        for pid, m, mpn in existing_rows
+    }
+
+    truly_new_actions = []
+
+    # 2. Re-classify new_product_actions that actually match an existing product
+    for action in new_product_actions:
         if not action.cpl_item:
             raise HTTPException(500, "CPL data missing for new product")
-
         cpl = action.cpl_item
+        key = (str(cpl.manufacturer_name).strip().upper(), str(cpl.manufacturer_part_number).strip().upper())
+        existing_pid = product_lookup.get(key)
+        if existing_pid:
+            # Treat as update/reactivation of this existing product id instead of inserting a duplicate
+            existing_product_actions[existing_pid].append(action)
+        else:
+            truly_new_actions.append(action)
 
-        existing_product = (
-            db.query(ProductMaster)
-            .filter(
-                ProductMaster.client_id == client_id,
-                func.upper(ProductMaster.manufacturer) == func.upper(cpl.manufacturer_name),
-                func.upper(ProductMaster.manufacturer_part_number) == func.upper(cpl.manufacturer_part_number),
+    # 3. Load all products to update in a single query
+    product_ids_to_update = list(existing_product_actions.keys())
+    products_by_id = {}
+    if product_ids_to_update:
+        loaded_products = db.query(ProductMaster).filter(ProductMaster.product_id.in_(product_ids_to_update)).all()
+        products_by_id = {p.product_id: p for p in loaded_products}
+
+    # 4. Bulk update the is_current flag on history records for products to update
+    if product_ids_to_update:
+        db.execute(
+            update(ProductHistory)
+            .where(
+                ProductHistory.product_id.in_(product_ids_to_update),
+                ProductHistory.is_current == True
             )
-            .first()
+            .values(is_current=False, effective_end_date=now)
         )
 
-        if existing_product:
-            existing_product.is_deleted = False
-            existing_product.commercial_price = action.new_price
-            existing_product.item_description = cpl.item_description
-            existing_product.item_name = cpl.item_name
+    histories_to_insert = []
 
-            db.add(create_product_history_snapshot(existing_product, client_id, is_current=True))
-            continue
-
-        row_data = {
-            "manufacturer": cpl.manufacturer_name,
-            "manufacturer_part_number": cpl.manufacturer_part_number,
-            "item_name": cpl.item_name,
-        }
-
-        new_product = ProductMaster(
-            client_id=client_id,
-            item_type="B",
-            manufacturer=cpl.manufacturer_name,
-            manufacturer_part_number=cpl.manufacturer_part_number,
-            item_name=cpl.item_name,
-            item_description=cpl.item_description,
-            commercial_price=action.new_price,
-            country_of_origin=cpl.origin_country,
-            currency="USD",
-            row_signature=identity_signature(row_data),
-            is_deleted=False,
-        )
-
-        db.add(new_product)
-        db.flush()
-
-        db.add(create_product_history_snapshot(new_product, client_id, is_current=True))
-
-    for product_id, action_list in existing_product_actions.items():
-
-        product = db.query(ProductMaster).filter_by(product_id=product_id).first()
+    # 5. Apply updates to the loaded existing products in memory
+    for pid, action_list in existing_product_actions.items():
+        product = products_by_id.get(pid)
         if not product:
-            raise HTTPException(500, f"Product {product_id} not found")
-
-        current_history = (
-            db.query(ProductHistory)
-            .filter_by(product_id=product.product_id, is_current=True)
-            .first()
-        )
-
-        if current_history:
-            current_history.is_current = False
-            current_history.effective_end_date = now
+            raise HTTPException(500, f"Product {pid} not found")
 
         remove_product = False
-
         for action in action_list:
-
             if action.action_type == "REMOVED_PRODUCT":
                 remove_product = True
-
             elif action.action_type in ("PRICE_INCREASE", "PRICE_DECREASE"):
                 product.commercial_price = action.new_price
-
             elif action.action_type == "DESCRIPTION_CHANGE":
                 product.item_description = action.new_description
-
             elif action.action_type == "NAME_CHANGE":
                 product.item_name = action.new_name
+            elif action.action_type == "NEW_PRODUCT":
+                # Reactivation scenario
+                cpl = action.cpl_item
+                product.commercial_price = action.new_price
+                product.item_description = cpl.item_description
+                product.item_name = cpl.item_name
 
-        if remove_product:
-            product.is_deleted = True
-        else:
-            product.is_deleted = False
+        product.is_deleted = remove_product
 
-        db.add(create_product_history_snapshot(product, client_id, is_current=True))
+        # Instantiate history snapshot for bulk insertion later
+        snapshot = create_product_history_snapshot(product, client_id, is_current=True)
+        histories_to_insert.append(snapshot)
+
+    # 6. Bulk insert truly new products
+    if truly_new_actions:
+        to_insert_master = []
+        for action in truly_new_actions:
+            cpl = action.cpl_item
+            row_data = {
+                "manufacturer": cpl.manufacturer_name,
+                "manufacturer_part_number": cpl.manufacturer_part_number,
+                "item_name": cpl.item_name,
+            }
+            to_insert_master.append({
+                "client_id": client_id,
+                "item_type": "B",
+                "manufacturer": cpl.manufacturer_name,
+                "manufacturer_part_number": cpl.manufacturer_part_number,
+                "item_name": cpl.item_name,
+                "item_description": cpl.item_description,
+                "commercial_price": action.new_price,
+                "country_of_origin": cpl.origin_country,
+                "currency": "USD",
+                "row_signature": identity_signature(row_data),
+                "is_deleted": False,
+            })
+
+        stmt = pg_insert(ProductMaster).values(to_insert_master).returning(
+            ProductMaster.product_id,
+            ProductMaster.manufacturer,
+            ProductMaster.manufacturer_part_number
+        )
+        result = db.execute(stmt).all()
+
+        new_id_map = {
+            (str(m).strip().upper(), str(mpn).strip().upper()): pid
+            for pid, m, mpn in result
+        }
+
+        # Build snapshot histories for the new products
+        for idx, action in enumerate(truly_new_actions):
+            cpl = action.cpl_item
+            key = (str(cpl.manufacturer_name).strip().upper(), str(cpl.manufacturer_part_number).strip().upper())
+            pid = new_id_map.get(key)
+            if not pid:
+                continue
+
+            temp_payload = to_insert_master[idx].copy()
+            temp_payload["product_id"] = pid
+            temp_product = ProductMaster(**temp_payload)
+
+            snapshot = create_product_history_snapshot(temp_product, client_id, is_current=True)
+            histories_to_insert.append(snapshot)
+
+    # 7. Bulk insert all new history snapshot records
+    if histories_to_insert:
+        db.add_all(histories_to_insert)
 
     job.status_id = approved_id
-
     db.commit()
 
     return JobApproveResponse.model_validate({
