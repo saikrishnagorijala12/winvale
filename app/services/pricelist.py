@@ -42,9 +42,41 @@ def upload_cpl_service(
     if not user:
         raise HTTPException(status_code=401, detail="Invalid user")
 
+    if not job_id:
+        job = create_job(db, client_id, user_email)
+        job_id = job.job_id
+
+    # Save the raw uploaded files to S3 up front, before any parsing/
+    # analysis runs, instead of only after everything below succeeds. If a
+    # file turns out to be malformed (bad headers, the pandas reindex bug,
+    # etc.) and this function raises partway through, the original upload
+    # is still on S3 and recorded against this job_id - so it can be
+    # inspected or reprocessed instead of being lost with the exception.
+    notify("Saving uploaded files...", 15)
+    for file in files:
+        file.file.seek(0)
+        s3.save_uploaded_file(db, client_id, file, user_email, "cpl_upload", job_id)
+
     required_cols = {
         "part_number",
         "commercial_list_price_(gv)",
+    }
+
+    # The only columns this function ever reads (via row.get(...) below).
+    # Client CPL templates routinely carry extra clutter on the same row as
+    # the real headers - color-coded legends ("Leave as is", "Add to
+    # Catalog", ...), blank gap columns, dealer-cost columns, etc. Blank
+    # header cells all normalize to the same "nan" string, so keeping that
+    # clutter around leaves the DataFrame with duplicate column names; when
+    # multiple files are combined below, pd.concat has to reindex columns
+    # across them and raises "Reindexing only valid with uniquely valued
+    # Index objects". Selecting down to just the known columns avoids that
+    # and drops data we'd never use anyway.
+    known_cols = required_cols | {
+        "manufacturer",
+        "product_description",
+        "product_name",
+        "country_of_origin_(coo)",
     }
 
     dataframes = []
@@ -59,8 +91,16 @@ def upload_cpl_service(
                 detail=f"Could not detect header row in file: {file.filename}"
              )
 
+        header_vals = raw_df.iloc[header_row]
+        # Drop columns with no header label (blank/NaN cells trailing the real
+        # header row) - keeping them turns into duplicate "nan" column labels
+        # once headers are normalized, which breaks pd.concat/reindex later.
+        valid_mask = header_vals.notna() & (header_vals.astype(str).str.strip() != "")
+        raw_df = raw_df.loc[:, valid_mask]
+        header_vals = header_vals[valid_mask]
+
         df = raw_df.iloc[header_row + 1:].copy()
-        df.columns = raw_df.iloc[header_row]
+        df.columns = header_vals
         df.reset_index(drop=True, inplace=True)
 
         df = normalize_headers(df)
@@ -72,7 +112,15 @@ def upload_cpl_service(
                 status_code=400,
                 detail=f"File {file.filename} is missing required columns: {', '.join(missing)}"
             )
-        
+
+        # Take only the columns this function actually reads. Client
+        # templates carry extra columns alongside the real headers (dealer
+        # cost, color-coded legends like "Leave as is" / "Add to Catalog",
+        # etc.) that we never use - dropping them here, rather than
+        # carrying them through pd.concat below, keeps each file's frame
+        # limited to a known, uniquely-named set of columns.
+        df = df.loc[:, [c for c in known_cols if c in df.columns]]
+
         dataframes.append(df)
 
     if not dataframes:
@@ -81,13 +129,6 @@ def upload_cpl_service(
     # Combine all valid dataframes
     df = pd.concat(dataframes, ignore_index=True)
     total_rows = len(df)
-    
-    if not job_id:
-        notify("Creating analysis job...", 20)
-        job = create_job(db, client_id, user_email)
-        job_id = job.job_id
-    else:
-        notify("Using pre-created job...", 20)
 
     cpl_map = {}
 
@@ -415,10 +456,6 @@ def upload_cpl_service(
     db.commit()
 
     notify("Analysis complete", 100)
-
-    for file in files:
-        file.file.seek(0)
-        s3.save_uploaded_file(db, client_id, file, user_email, "cpl_upload", job_id)
 
     return CPLUploadResponse.model_validate({
         "job_id": job_id,

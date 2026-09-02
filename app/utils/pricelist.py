@@ -1,4 +1,5 @@
 from decimal import Decimal, InvalidOperation
+import numpy as np
 import pandas as pd
 from fastapi import HTTPException
 
@@ -99,6 +100,27 @@ def normalize_headers(df: pd.DataFrame) -> pd.DataFrame:
 
     df.columns = normalized_cols
     df = df.rename(columns=rename_map)
+
+    # A sheet can carry multiple columns that alias to the same canonical
+    # field (e.g. both "Price" and "MSRP" map to commercial_list_price_(gv)).
+    # Leaving duplicate column labels breaks downstream pandas operations
+    # like pd.concat/reindex, so coalesce them into a single column instead,
+    # preferring the left-most column's value and falling back to the others.
+    if df.columns.duplicated().any():
+        deduped = {}
+        for name in df.columns.unique():
+            cols = df.loc[:, df.columns == name]
+            if cols.shape[1] == 1:
+                deduped[name] = cols.iloc[:, 0]
+                continue
+            # Coalesce left-to-right: first non-null value per row, else NaN.
+            values = cols.to_numpy()
+            mask = pd.isna(values)
+            first_idx = np.argmax(~mask, axis=1)
+            coalesced = values[np.arange(len(values)), first_idx]
+            coalesced[mask.all(axis=1)] = np.nan
+            deduped[name] = pd.Series(coalesced, index=cols.index)
+        df = pd.DataFrame(deduped)
 
     return df
 
