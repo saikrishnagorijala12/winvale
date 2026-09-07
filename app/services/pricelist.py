@@ -178,7 +178,7 @@ def upload_cpl_service(
         )
         result = db.execute(stmt).all()
         for cid, m, mpn in result:
-            key = (str(m).strip().upper(), str(mpn).strip().upper())
+            key = (normalize_upper(m), normalize_upper(mpn))
             if key in cpl_map:
                 cpl_map[key]["cpl_id"] = cid
         cpl_rows_to_insert.clear()

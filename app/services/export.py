@@ -206,7 +206,7 @@ def export_price_modifications_excel(
         row = [
             res.item_type,
             res.p_mfr if res.p_mfr else res.cpl_mfr,
-            res.p_mpn if res.p_mpn else res.cpl_mpn,
+            res.p_mpn if res.p_mpn else (res.cpl_mpn if res.cpl_mpn else "N/A"),
             res.vendor_part_number,
             res.sin,
             res.p_name if res.p_name else res.cpl_name,
