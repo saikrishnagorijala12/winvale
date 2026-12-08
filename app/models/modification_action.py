@@ -1,14 +1,20 @@
 from sqlalchemy import (
     Column, Integer, Numeric, Text,
-    TIMESTAMP, ForeignKey, text
+    TIMESTAMP, ForeignKey, text, Index
 )
-from app.models.base import Base, SCHEMA_TABLE_ARGS, schema_fk
+from app.models.base import Base, DB_SCHEMA, schema_fk
 from sqlalchemy.orm import relationship
 
 
 class ModificationAction(Base):
     __tablename__ = "modification_action"
-    __table_args__ = SCHEMA_TABLE_ARGS
+    __table_args__ = (
+        Index("ix_modification_action_cpl_id", "cpl_id"),
+        Index("ix_modification_action_product_id", "product_id"),
+        Index("ix_modification_action_job_id", "job_id"),
+        Index("ix_modification_action_client_id", "client_id"),
+        {"schema": DB_SCHEMA},
+    )
 
     action_id = Column(Integer, primary_key=True, autoincrement=True)
 

@@ -5,14 +5,18 @@ from sqlalchemy import (
     Numeric,
     TIMESTAMP,
     ForeignKey,
-    text
+    text,
+    Index,
 )
 from sqlalchemy.orm import relationship
-from app.models.base import Base, SCHEMA_TABLE_ARGS, schema_fk
+from app.models.base import Base, DB_SCHEMA, schema_fk
 
 class ProductDim(Base):
     __tablename__ = "product_dim"
-    __table_args__ = SCHEMA_TABLE_ARGS
+    __table_args__ = (
+        Index("ix_product_dim_product_id", "product_id"),
+        {"schema": DB_SCHEMA},
+    )
 
     dim_id = Column(Integer, primary_key=True, autoincrement=True)
 

@@ -1,13 +1,16 @@
 from sqlalchemy import (
     Column, Integer, Text, Numeric,
-    TIMESTAMP, ForeignKey, text
+    TIMESTAMP, ForeignKey, text, Index
 )
-from app.models.base import Base, SCHEMA_TABLE_ARGS, schema_fk
+from app.models.base import Base, DB_SCHEMA, schema_fk
 from sqlalchemy.orm import relationship
 
 class CPLList(Base):
     __tablename__ = "cpl_list"
-    __table_args__ = SCHEMA_TABLE_ARGS
+    __table_args__ = (
+        Index("ix_cpl_list_client_id", "client_id"),
+        {"schema": DB_SCHEMA},
+    )
 
     cpl_id = Column(Integer, primary_key=True, autoincrement=True)
 
